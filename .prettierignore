@@ -1,0 +1,6 @@
+data/
+docs/listings.md
+src/generated/
+coverage/
+.pgdata/
+.pgdata-test/

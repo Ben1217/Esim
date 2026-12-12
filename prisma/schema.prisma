@@ -1,0 +1,377 @@
+// Money is always an integer of minor units: *Sen = MYR sen, *UsdCents = USD cents.
+// Only the pricing config uses Decimal (markup and rate are ratios, not amounts).
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Channel {
+  WEBSITE
+  SHOPEE
+  LAZADA
+}
+
+enum ProductType {
+  DAILY_PACK
+  DATA_PACK
+}
+
+enum ProductStatus {
+  ACTIVE
+  DELISTED
+}
+
+enum OrderStatus {
+  RECEIVED
+  FULFILLED
+  NEEDS_ATTENTION
+  PARTIALLY_REFUNDED
+  REFUNDED
+}
+
+enum UnitStatus {
+  PENDING_PURCHASE
+  AWAITING_ESIM
+  READY
+  DELIVERED
+  FAILED
+  REFUNDED
+}
+
+enum PurchaseStatus {
+  PENDING
+  SENT
+  ISSUED
+  FAILED
+  CANCELLED
+}
+
+enum DeliveryStatus {
+  PENDING
+  SENT
+  CANCELLED
+}
+
+enum EventSource {
+  PROVIDER
+  SHOPEE
+  LAZADA
+  WEBSITE
+}
+
+enum RefundSource {
+  WEBSITE_BUYER
+  SHOPEE_CALLBACK
+  LAZADA_CALLBACK
+  ADMIN
+}
+
+enum RefundStatus {
+  AWAITING_PROVIDER_CREDIT
+  SETTLED
+}
+
+enum PriceSyncStatus {
+  PENDING
+  SENT
+}
+
+enum SettlementSource {
+  WEBSITE_PAYMENT
+  SHOPEE_ESCROW
+  LAZADA_FINANCE
+}
+
+/// Single row (id = 1): the pricing rule. Both values are configurable at runtime.
+model PricingConfig {
+  id         Int      @id @default(1)
+  markup     Decimal  @db.Decimal(8, 4)
+  usdMyrRate Decimal  @db.Decimal(12, 6)
+  updatedAt  DateTime @updatedAt
+}
+
+/// One row per provider product, kept in sync from products/list.
+model ProviderProduct {
+  id               Int           @id @default(autoincrement())
+  productCode      String        @unique
+  name             String
+  type             ProductType
+  destinationKey   String
+  destinationName  String
+  countryCodes     String[]
+  costUsdCents     Int
+  usagePeriod      Int
+  validityPeriod   Int
+  /// GB per day (day pass) or in total (data plan); null means Unlimited.
+  allowanceGb      Int?
+  activeType       String
+  ruleDesc         String
+  /// The five fields below are documented by the provider but absent from the supplied data.
+  mccList          String[]
+  periodType       Int?
+  limitSpeed       String?
+  cardType         String?
+  lastModifiedTime String?
+  /// Detects changes between syncs, since the provider gives no change feed.
+  contentHash      String
+  status           ProductStatus @default(ACTIVE)
+  lastSyncedAt     DateTime
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+
+  variations     Variation[]
+  priceOverrides PriceOverride[]
+  orderItems     OrderItem[]
+
+  @@index([destinationKey, type])
+}
+
+model Listing {
+  id             Int         @id @default(autoincrement())
+  channel        Channel
+  destinationKey String
+  type           ProductType
+  title          String
+  tier1Name      String
+  tier2Name      String
+  /// The platform's own item id once the listing is published there.
+  externalId     String?
+  createdAt      DateTime    @default(now())
+
+  variations Variation[]
+
+  @@unique([channel, title])
+  @@index([channel, destinationKey, type])
+}
+
+model Variation {
+  id         Int      @id @default(autoincrement())
+  listingId  Int
+  productId  Int
+  /// Denormalised from the listing so the database enforces one variation per product per channel.
+  channel    Channel
+  tier1Value String
+  tier2Value String
+  sku        String   @unique
+  externalId String?
+  createdAt  DateTime @default(now())
+
+  listing    Listing         @relation(fields: [listingId], references: [id], onDelete: Cascade)
+  product    ProviderProduct @relation(fields: [productId], references: [id])
+  orderItems OrderItem[]
+  priceSyncs PriceSync[]
+
+  @@unique([listingId, tier1Value, tier2Value])
+  @@unique([channel, productId])
+}
+
+/// An admin-keyed price for one product on one channel. Survives a regroup of the listings.
+model PriceOverride {
+  id        Int             @id @default(autoincrement())
+  channel   Channel
+  productId Int
+  priceSen  Int
+  setBy     String
+  updatedAt DateTime        @updatedAt
+  product   ProviderProduct @relation(fields: [productId], references: [id])
+
+  @@unique([channel, productId])
+}
+
+/// Outbox of price changes to push to Shopee and Lazada.
+model PriceSync {
+  id          Int             @id @default(autoincrement())
+  variationId Int
+  channel     Channel
+  priceSen    Int
+  reason      String
+  status      PriceSyncStatus @default(PENDING)
+  attempts    Int             @default(0)
+  lastError   String?
+  createdAt   DateTime        @default(now())
+  sentAt      DateTime?
+  variation   Variation       @relation(fields: [variationId], references: [id], onDelete: Cascade)
+
+  @@index([status, createdAt])
+}
+
+model Order {
+  id              Int         @id @default(autoincrement())
+  /// Our own order number, e.g. WEB-20260101-AB12CD34.
+  orderNo         String      @unique
+  channel         Channel
+  /// Website: the client's Idempotency-Key. Shopee/Lazada: the platform's order id.
+  externalOrderId String
+  /// Hash of the accepted payload, to tell a retry from a different order reusing the id.
+  requestHash     String
+  status          OrderStatus @default(RECEIVED)
+  buyerEmail      String?
+  buyerName       String?
+  currency        String      @default("MYR")
+  totalSen        Int
+  /// USD to MYR rate at the time of the order, used for every profit conversion.
+  fxUsdMyrRate    Decimal     @db.Decimal(12, 6)
+  placedAt        DateTime
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
+
+  items      OrderItem[]
+  units      OrderUnit[]
+  refunds    Refund[]
+  settlement OrderSettlement?
+
+  @@unique([channel, externalOrderId])
+  @@index([createdAt])
+}
+
+model OrderItem {
+  id             Int             @id @default(autoincrement())
+  orderId        Int
+  variationId    Int
+  productId      Int
+  quantity       Int
+  /// What the buyer paid per eSIM, in MYR sen.
+  unitPriceSen   Int
+  externalItemId String?
+  order          Order           @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  variation      Variation       @relation(fields: [variationId], references: [id])
+  product        ProviderProduct @relation(fields: [productId], references: [id])
+  units          OrderUnit[]
+}
+
+/// One row per eSIM bought: an item with quantity 3 has three units.
+model OrderUnit {
+  id               Int        @id @default(autoincrement())
+  orderId          Int
+  orderItemId      Int
+  /// 1, 2, 3, ... across the whole order.
+  unitNo           Int
+  /// Sent to the provider as channelOrderNo (max 100 characters).
+  channelOrderNo   String     @unique
+  status           UnitStatus @default(PENDING_PURCHASE)
+  /// Provider cost in USD cents, copied from the product when the order is accepted.
+  costUsdCents     Int
+  iccid            String?    @unique
+  qrCode           String?
+  /// Latest provider order status (NOTACTIVE, INUSE, ...) from status webhooks.
+  providerStatus   String?
+  profileState     String?
+  /// Time of the newest status event applied, so a late retry of an older event cannot regress it.
+  providerStatusAt DateTime?
+  refundedAt       DateTime?
+  createdAt        DateTime   @default(now())
+  updatedAt        DateTime   @updatedAt
+
+  order       Order              @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  item        OrderItem          @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
+  purchases   ProviderPurchase[]
+  delivery    Delivery?
+  refundLines RefundLine[]
+
+  @@unique([orderId, unitNo])
+}
+
+/// One attempt to buy one eSIM. The idempotency key is written BEFORE the provider is called.
+model ProviderPurchase {
+  id              Int            @id @default(autoincrement())
+  unitId          Int
+  attempt         Int
+  idempotencyKey  String         @unique
+  status          PurchaseStatus @default(PENDING)
+  providerOrderNo String?        @unique
+  sendAttempts    Int            @default(0)
+  nextAttemptAt   DateTime       @default(now())
+  /// A worker holds the row until this time; a crashed worker's claim simply expires.
+  lockedUntil     DateTime?
+  failureCode     String?
+  failureMessage  String?
+  issuedAt        DateTime?
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+  unit            OrderUnit      @relation(fields: [unitId], references: [id], onDelete: Cascade)
+
+  @@unique([unitId, attempt])
+  @@index([status, nextAttemptAt])
+}
+
+/// At most one delivery per unit (unique unitId): a repeat webhook can never deliver twice.
+model Delivery {
+  id        Int            @id @default(autoincrement())
+  unitId    Int            @unique
+  method    String
+  recipient String?
+  status    DeliveryStatus @default(PENDING)
+  attempts  Int            @default(0)
+  sentAt    DateTime?
+  createdAt DateTime       @default(now())
+  unit      OrderUnit      @relation(fields: [unitId], references: [id], onDelete: Cascade)
+}
+
+/// Every inbound webhook or poll result, for dedupe and audit.
+model InboundEvent {
+  id             Int         @id @default(autoincrement())
+  source         EventSource
+  eventKey       String
+  type           String
+  payload        Json
+  signatureValid Boolean
+  outcome        String
+  receivedAt     DateTime    @default(now())
+  processedAt    DateTime?
+
+  @@unique([source, eventKey])
+}
+
+model Refund {
+  id         Int          @id @default(autoincrement())
+  orderId    Int
+  channel    Channel
+  source     RefundSource
+  /// Idempotency: the platform's refund id, or the website request's Idempotency-Key.
+  requestKey String
+  reason     String
+  status     RefundStatus @default(AWAITING_PROVIDER_CREDIT)
+  createdAt  DateTime     @default(now())
+  order      Order        @relation(fields: [orderId], references: [id])
+  lines      RefundLine[]
+
+  @@unique([channel, requestKey])
+}
+
+/// One refunded eSIM. The buyer amount and the provider credit are separate columns on purpose.
+model RefundLine {
+  id                       Int       @id @default(autoincrement())
+  refundId                 Int
+  /// Unique: an eSIM can be refunded only once.
+  unitId                   Int       @unique
+  /// What the buyer got back, in MYR sen.
+  buyerRefundSen           Int
+  /// Provider status when the refund was recorded, e.g. NOTACTIVE or INUSE.
+  providerStatusAtRefund   String?
+  /// What the provider credited back to us, in USD cents. Null = not recorded yet; 0 = recorded as nothing.
+  providerCreditUsdCents   Int?
+  providerCreditRecordedAt DateTime?
+  providerCreditRecordedBy String?
+  refund                   Refund    @relation(fields: [refundId], references: [id], onDelete: Cascade)
+  unit                     OrderUnit @relation(fields: [unitId], references: [id])
+}
+
+/// What the channel actually pays us for an order (escrow, finance transaction, or the payment).
+model OrderSettlement {
+  id               Int              @id @default(autoincrement())
+  orderId          Int              @unique
+  source           SettlementSource
+  /// Net amount the channel pays us after its fees, in MYR sen.
+  netRevenueSen    Int
+  feesSen          Int
+  /// True when the channel's figure already deducts buyer refunds, so we must not deduct them twice.
+  refundsReflected Boolean          @default(false)
+  isFinal          Boolean          @default(false)
+  fetchedAt        DateTime
+  order            Order            @relation(fields: [orderId], references: [id], onDelete: Cascade)
+}

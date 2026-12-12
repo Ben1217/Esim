@@ -1,0 +1,8 @@
+node_modules
+dist
+coverage
+.env
+.pgdata
+.pgdata-test
+src/generated
+*.log
