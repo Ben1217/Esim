@@ -4,7 +4,7 @@ import {
   buildIssuedEvent,
   buildOrderStatusEvent,
 } from '../src/provider/events.js';
-import { processDeliveries } from '../src/services/delivery.js';
+import { processDeliveries, type EsimMessage, type Notifier } from '../src/services/delivery.js';
 import { ingestOrder } from '../src/services/orders.js';
 import { handleProviderWebhook } from '../src/services/providerWebhook.js';
 import { closeTestDb, resetDatabase, testDb } from './helpers/db.js';
@@ -144,6 +144,44 @@ describe('eSIM issued (eventType 1, success)', () => {
     expect(await processDeliveries(db, ctx.notifier)).toMatchObject({ sent: 0, failed: 1 });
     expect(await processDeliveries(db, ctx.notifier)).toMatchObject({ sent: 1, failed: 0 });
     expect(ctx.notifier.sent).toHaveLength(1);
+  });
+
+  it('reports why a delivery failed instead of dropping the error', async () => {
+    await placeOrder();
+    await runPurchases(ctx);
+    await issueEsims(ctx, (await db.order.findFirstOrThrow()).orderNo);
+    ctx.notifier.failNext = 1;
+    const delivery = await db.delivery.findFirstOrThrow();
+
+    const result = await processDeliveries(db, ctx.notifier);
+
+    expect(result.failures).toEqual([
+      { deliveryId: delivery.id, error: 'delivery channel unavailable' },
+    ]);
+  });
+
+  it('sends each eSIM exactly once when the delivery channel is slow', async () => {
+    // Two sends of 3 s each take longer than Prisma's default 5 s interactive transaction.
+    const SLOW_SEND_MS = 3_000;
+    const sent: EsimMessage[] = [];
+    const slowNotifier: Notifier = {
+      async sendEsim(message) {
+        await new Promise((resolve) => setTimeout(resolve, SLOW_SEND_MS));
+        sent.push(message);
+      },
+    };
+    const order = await placeOrder(2);
+    await runPurchases(ctx);
+    await issueEsims(ctx, order.orderNo);
+
+    await processDeliveries(db, slowNotifier);
+    await processDeliveries(db, slowNotifier);
+
+    expect(sent.map((m) => m.unitNo).sort()).toEqual([1, 2]);
+    expect(await db.delivery.count({ where: { status: 'SENT' } })).toBe(2);
+    expect((await db.order.findUniqueOrThrow({ where: { id: order.id } })).status).toBe(
+      'FULFILLED',
+    );
   });
 
   it('accepts the webhook even if it arrives before the create call was answered', async () => {

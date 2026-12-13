@@ -47,7 +47,10 @@ const timer = setInterval(async () => {
   running = true;
   try {
     await processPendingPurchases(db, provider);
-    await processDeliveries(db, notifier);
+    const deliveries = await processDeliveries(db, notifier);
+    for (const failure of deliveries.failures) {
+      app.log.warn(failure, 'eSIM delivery failed; it stays pending for the next run');
+    }
     await processPriceSyncs(db, gateway);
   } catch (error) {
     app.log.error({ err: error }, 'worker run failed');
