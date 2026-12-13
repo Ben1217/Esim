@@ -149,6 +149,36 @@ describe('groupCatalogue: edge cases', () => {
     const holey = [entry('a', 1, 1, 100), entry('b', 1, 2, 120), entry('c', 2, 2, 150)];
     const listings = groupCatalogue(holey, 'SHOPEE');
     expect(findPlanViolations(holey, listings, CHANNEL_LIMITS.SHOPEE)).toEqual([]);
+    // Every listing stays a full grid: no Data x Days choice that has no product behind it.
+    for (const listing of listings) {
+      const [tier1, tier2] = listing.tiers;
+      expect(listing.variations).toHaveLength(tier1.values.length * tier2.values.length);
+    }
+  });
+
+  it('flags a listing whose tiers offer a combination that has no variation', () => {
+    const holey = [entry('a', 1, 1, 100), entry('b', 1, 2, 120), entry('c', 2, 2, 150)];
+    const listing: ListingPlan = {
+      channel: 'LAZADA',
+      destinationKey: 'TH',
+      type: 'DAILY_PACK',
+      title: 'Thailand Daily 1GB/2GB, 1–2 Days',
+      tiers: [
+        { name: 'Data', values: ['1GB', '2GB'] },
+        { name: 'Days', values: ['1', '2'] },
+      ],
+      variations: holey.map((e) => ({
+        productCode: e.productCode,
+        allowanceLabel: `${e.allowanceGb}GB`,
+        days: e.usagePeriod,
+        tier1Value: `${e.allowanceGb}GB`,
+        tier2Value: String(e.usagePeriod),
+        priceSen: e.priceSen,
+      })),
+    };
+    expect(findListingViolations(listing, CHANNEL_LIMITS.LAZADA).join(' ')).toMatch(
+      /3 variations do not fill the 2×2 tier grid/,
+    );
   });
 
   it('detects a coverage violation when a product is missing from the plan', () => {

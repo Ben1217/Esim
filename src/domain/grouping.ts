@@ -6,7 +6,8 @@ export { CHANNEL_LIMITS, type ChannelLimits };
 /**
  * Grouping works per destination and product type. Inside one bucket every listing is a
  * rectangle: a contiguous run of allowances x a contiguous run of day counts. A rectangle is
- * valid when its SKU count and (on Shopee) its price ratio are within the channel limits.
+ * valid when every cell of it has a product (a full grid, even if the catalogue has holes) and
+ * its SKU count and (on Shopee) its price ratio are within the channel limits.
  * We pick the split with the fewest listings, then the most even listing sizes, and drop nothing:
  * a single-SKU listing always satisfies every limit, so dropping is never needed.
  */
@@ -84,9 +85,20 @@ function withinRatio(prices: number[], maxRatio: number | null): boolean {
   return Math.max(...prices) <= maxRatio * Math.min(...prices);
 }
 
+/**
+ * Every allowance x day combination in the band has a product, so the two-tier selector never
+ * offers a choice that does not exist. Cells are unique per (allowance, days), checked on input.
+ */
+function isFullGrid(cells: CatalogueEntry[]): boolean {
+  const allowances = new Set(cells.map((c) => c.allowanceGb)).size;
+  const days = new Set(cells.map((c) => c.usagePeriod)).size;
+  return cells.length === allowances * days;
+}
+
 function bandFits(cells: CatalogueEntry[], limits: ChannelLimits): boolean {
   if (cells.length === 0) return false;
   if (limits.maxSkus !== null && cells.length > limits.maxSkus) return false;
+  if (!isFullGrid(cells)) return false;
   return withinRatio(
     cells.map((c) => c.priceSen),
     limits.maxPriceRatio,
@@ -316,6 +328,12 @@ export function findListingViolations(listing: ListingPlan, limits: ChannelLimit
   const pairs = listing.variations.map((v) => `${v.tier1Value}|${v.tier2Value}`);
   if (new Set(pairs).size !== pairs.length) {
     violations.push('two variations share the same tier values');
+  }
+  const [tier1, tier2] = listing.tiers;
+  if (count > 0 && count !== tier1.values.length * tier2.values.length) {
+    violations.push(
+      `${count} variations do not fill the ${tier1.values.length}×${tier2.values.length} tier grid`,
+    );
   }
   return violations;
 }
