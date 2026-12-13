@@ -72,17 +72,17 @@ The database tests need no setup: `tests/globalSetup.ts` uses `TEST_DATABASE_URL
 answers there, otherwise it starts a throwaway embedded PostgreSQL in `.pgdata-test`, then applies
 the real migrations. Files run one after another because they share that database.
 
-| File                                         | Covers                                                                                                                                                                                                               |
-| -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `money`, `catalogue`, `pricing`, `signature` | Integer money and rounding, catalogue parsing and anomalies, override rules, the provider's MD5 signature                                                                                                            |
-| `grouping`                                   | Every listing of every channel stays within its limits, all 570 products placed exactly once, Unlimited isolated on marketplaces                                                                                     |
-| `schema`                                     | The database itself rejects bad data: partial unique index (one live purchase per unit), CHECK constraints, unique keys                                                                                              |
-| `pricingService`                             | Stored listings, overrides per channel, the 7× rule under concurrency, price pushes with retry, markup and rate changes                                                                                              |
-| `orders`                                     | Order intake, duplicate and concurrent identical orders, website key reuse, poll plus webhook, purchase retry with the same key, backoff, definitive failure, admin retry                                            |
-| `providerWebhook`                            | Success and failure events, the same webhook five times in parallel, replay after delivery, webhook before the create call returns, bad signature, unknown order, out-of-order status events                         |
-| `refunds`                                    | The three required cases, partial refund, unit choice, Shopee and Lazada callbacks, duplicate and racing refunds, refund while the purchase is pending or in flight, write-once provider credit, who may see an eSIM |
-| `profit`                                     | Hand-computed profit fixtures, estimated versus settled, settlement that already includes refunds, the report adds up to the orders                                                                                  |
-| `http`                                       | The API: status codes, the single error shape, signatures, the admin key, no email in logs                                                                                                                           |
+| File                                         | Covers                                                                                                                                                                                                                                                                     |
+| -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `money`, `catalogue`, `pricing`, `signature` | Integer money and rounding, catalogue parsing and anomalies, override rules, the provider's MD5 signature                                                                                                                                                                  |
+| `grouping`                                   | Every listing of every channel stays within its limits, all 570 products placed exactly once, Unlimited isolated on marketplaces, every listing a full Data × Days grid even when the catalogue has a hole                                                                 |
+| `schema`                                     | The database itself rejects bad data: partial unique index (one live purchase per unit), CHECK constraints, unique keys                                                                                                                                                    |
+| `pricingService`                             | Stored listings, overrides per channel, the 7× rule under concurrency, price pushes with retry (a retried older change never overwrites a newer price), markup and rate changes                                                                                            |
+| `orders`                                     | Order intake, duplicate and concurrent identical orders, website key reuse, poll plus webhook, purchase retry with the same key, backoff, definitive failure, admin retry                                                                                                  |
+| `providerWebhook`                            | Success and failure events, the same webhook five times in parallel, replay after delivery, webhook before the create call returns, a repeated failure during an admin retry, bad signature, unknown order, out-of-order status events, a slow or failing delivery channel |
+| `refunds`                                    | The three required cases, partial refund, unit choice, Shopee and Lazada callbacks, duplicate and racing refunds, refund while the purchase is pending or in flight, write-once provider credit, who may see an eSIM                                                       |
+| `profit`                                     | Hand-computed profit fixtures, estimated versus settled, settlement that already includes refunds, the report adds up to the orders                                                                                                                                        |
+| `http`                                       | The API: status codes, the single error shape, signatures, the admin key, no email in logs                                                                                                                                                                                 |
 
 ## Stack and why
 
@@ -148,6 +148,7 @@ sum of squared SKU counts (so the listings are balanced). A rectangle is valid o
 | SKUs per listing             | none    | ≤ 50                               | ≤ 60   |
 | Highest ÷ lowest price       | none    | ≤ 7 (integer comparison, no float) | none   |
 | Unlimited in its own listing | no      | yes                                | yes    |
+| Full grid (no empty cell)    | yes     | yes                                | yes    |
 
 The 7× rule is the one that forces Shopee splits: a 1–30 day pass spans roughly 40–80× in price, so it
 is cut into day ranges (for example China 1–4, 5–9 and 10–30 days). Lazada has no ratio limit, so
@@ -163,8 +164,13 @@ Titles follow the pack's example style (for example `China Data Plan 1–5GB, 3�
 Shopee splits for China day passes differ from the pack's example: the grouper's balanced split is
 equally valid, and the pack says the grouping does not have to match.
 
-`findListingViolations` and `findPlanViolations` re-check a plan independently of the grouper. They run
-in the tests and again when listings are written to the database, so an invalid plan cannot be stored.
+The grid rule matters once the catalogue has a hole (for example a delisted product): the grouper
+then splits the listing rather than offer a Data × Days choice with no product behind it. With
+today's catalogue every bucket is already a full grid, so the listings above are unaffected.
+
+`findListingViolations` and `findPlanViolations` re-check a plan independently of the grouper
+(limits, coverage and the full grid). They run in the tests and again when listings are written to
+the database, so an invalid plan cannot be stored.
 
 ## Database structure
 
@@ -181,7 +187,9 @@ Schema: `prisma/schema.prisma`. Plain-language walk-through:
 - `PriceOverride` — an admin price per `(channel, product)`. The default price is computed, not stored,
   so a rate change re-prices everything without an update storm. The effective price is
   `override ?? default`.
-- `PriceSync` — an outbox of Shopee/Lazada price pushes (`PENDING`/`SENT`) so a failed push is retried.
+- `PriceSync` — an outbox of Shopee/Lazada price changes (`PENDING`/`SENT`) so a failed push is retried.
+  Each run pushes a variation's **current** price once and marks all its pending changes sent, so a
+  retried older change can never overwrite a newer price on the platform.
 
 **Orders**
 
@@ -237,7 +245,9 @@ records the result.
 **The provider webhook** (`eventType 1`). The signature is verified first (`401` on failure, nothing
 changes). The event is matched to a purchase by `idempotencyKey`, then by `channelOrderNo`. The purchase row
 is locked `FOR UPDATE`; an already `ISSUED` purchase is a duplicate and changes nothing. Success stores
-`iccid` and the QR code on the unit and creates one `Delivery`. Failure marks the unit failed. The
+`iccid` and the QR code on the unit and creates one `Delivery`. Failure marks the unit failed, but only
+for a purchase still in flight: a repeated failure for an attempt that already failed or was cancelled
+changes nothing, so it cannot undo an admin's newer retry of the same eSIM. The
 response is always `{"code":"0000","msg":"success"}`, including for unknown orders and unparseable events
 (so the provider does not retry forever); the raw event is kept in `InboundEvent`. A webhook that
 arrives before our `order/create` call has returned is accepted, and the worker then does not buy again.
@@ -245,7 +255,10 @@ arrives before our `order/create` call has returned is accepted, and the worker 
 
 **Delivery.** `processDeliveries` sends each `Delivery` once through a `Notifier`: email for the website,
 chat message for Shopee/Lazada (stubs). It is at-least-once towards the notifier: a crash between sending and
-committing can repeat one message, never create a second eSIM.
+committing can repeat one message, never create a second eSIM. Each delivery has its own short transaction
+(explicit 15 s timeout, 10 s limit per send), so a slow channel cannot push a batch past Prisma's 5 s
+default, roll back the messages already sent and send them again. A failed send stays pending and the
+worker logs why (never the QR code or address).
 
 ## Refunds
 
@@ -316,7 +329,8 @@ JSON everywhere; every error is `{ "message": "...", "errors": { "field": ["..."
 channel and variation; Shopee overrides that would break the 7× limit are rejected with `422` (checked inside
 a transaction with the listing row locked, so two simultaneous overrides cannot jointly break it). Every Shopee
 or Lazada price change (override, clear, markup or rate change) writes a `PriceSync` row, and
-`processPriceSyncs` pushes it and retries on failure. Variations with an override keep it when the rate changes.
+`processPriceSyncs` pushes the variation's current effective price (not the stored one) and retries on failure.
+Variations with an override keep it when the rate changes.
 
 ## What is stubbed
 
@@ -363,6 +377,9 @@ or Lazada price change (override, clear, markup or rate change) writes a `PriceS
   `@fastify/rate-limit`, which I did not add without approval).
 - Move the worker loop to a proper queue or separate process; schedule marketplace polling; add metrics and
   alerting on `NEEDS_ATTENTION`, stuck purchases and unrecorded provider credits.
+- Reconcile purchases stuck in `SENT` (no webhook after the provider's 2-hour retry window) with the
+  provider's `order/orders` lookup.
+- Give failed deliveries a backoff and an attempt cap (needs a `nextAttemptAt` column, so a migration).
 - Scheduled settlement and escrow import, so marketplace profit leaves `ESTIMATED` automatically.
 - Alert when a provider price changes so overrides and listings can be reviewed.
 - A UI for the admin tasks (overrides, provider credits, retries).
