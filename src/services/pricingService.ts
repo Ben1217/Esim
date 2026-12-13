@@ -242,40 +242,73 @@ export async function updatePricingConfig(
   });
 }
 
-/** Pushes pending price changes to Shopee and Lazada. A failed push stays pending for a retry. */
-export async function processPriceSyncs(db: Db, gateway: MarketplaceGateway) {
-  const pending = await db.priceSync.findMany({
+type PendingSync = Awaited<ReturnType<typeof loadPendingSyncs>>[number];
+
+function loadPendingSyncs(db: Db) {
+  return db.priceSync.findMany({
     where: { status: 'PENDING' },
     orderBy: { id: 'asc' },
     take: SYNC_BATCH_SIZE,
     include: { variation: { select: { sku: true, externalId: true } } },
   });
+}
+
+/**
+ * Pushes pending price changes to Shopee and Lazada. Each variation gets ONE push of the price it
+ * sells for now (override or default), not the price stored on each change: pushing stored prices
+ * one by one would let an older change that failed, retried after a newer one succeeded, leave the
+ * old price live on the platform. The push covers every pending change of that variation, so they
+ * are all marked sent together; a failed push leaves them all pending for the next run. A change
+ * made after this run read its batch keeps its own row and is pushed on the next run.
+ */
+export async function processPriceSyncs(db: Db, gateway: MarketplaceGateway) {
+  const pending = await loadPendingSyncs(db);
+  if (pending.length === 0) return { sent: 0, failed: 0 };
+
+  const config = await getPricingConfig(db);
+  const pricesByChannel = new Map<Channel, Map<number, EffectivePrice>>();
+  const currentPrice = async (channel: Channel, variationId: number) => {
+    const prices = pricesByChannel.get(channel) ?? (await getEffectivePrices(db, channel, config));
+    pricesByChannel.set(channel, prices);
+    const price = prices.get(variationId);
+    if (!price) throw new Error(`No ${channel} price for variation ${variationId}`);
+    return price.priceSen;
+  };
+
+  const byVariation = new Map<number, PendingSync[]>();
+  for (const sync of pending) {
+    byVariation.set(sync.variationId, [...(byVariation.get(sync.variationId) ?? []), sync]);
+  }
+
   let sent = 0;
   let failed = 0;
-  for (const sync of pending) {
-    if (sync.channel === 'WEBSITE') continue;
+  for (const [variationId, syncs] of byVariation) {
+    const [first] = syncs;
+    if (!first || first.channel === 'WEBSITE') continue;
+    const ids = syncs.map((s) => s.id);
     try {
       await gateway.pushPrice({
-        channel: sync.channel,
-        sku: sync.variation.sku,
-        externalId: sync.variation.externalId,
-        priceSen: sync.priceSen,
+        channel: first.channel,
+        sku: first.variation.sku,
+        externalId: first.variation.externalId,
+        priceSen: await currentPrice(first.channel, variationId),
       });
-      await db.priceSync.update({
-        where: { id: sync.id },
-        data: { status: 'SENT', sentAt: new Date(), attempts: { increment: 1 }, lastError: null },
-      });
-      sent += 1;
     } catch (error) {
-      await db.priceSync.update({
-        where: { id: sync.id },
+      await db.priceSync.updateMany({
+        where: { id: { in: ids } },
         data: {
           attempts: { increment: 1 },
           lastError: error instanceof Error ? error.message : String(error),
         },
       });
-      failed += 1;
+      failed += ids.length;
+      continue;
     }
+    await db.priceSync.updateMany({
+      where: { id: { in: ids } },
+      data: { status: 'SENT', sentAt: new Date(), attempts: { increment: 1 }, lastError: null },
+    });
+    sent += ids.length;
   }
   return { sent, failed };
 }

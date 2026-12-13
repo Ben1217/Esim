@@ -130,6 +130,34 @@ describe('price overrides', () => {
     expect(await processPriceSyncs(db, gateway)).toEqual({ sent: 0, failed: 0 });
   });
 
+  it('never leaves an older price live when a failed push is retried after a newer change', async () => {
+    const { lowest } = await roomyShopeeListing();
+    const olderPrice = lowest.priceSen + 50;
+    const newerPrice = lowest.priceSen + 80;
+    await setPriceOverride(db, {
+      channel: 'SHOPEE',
+      sku: lowest.sku,
+      priceSen: olderPrice,
+      actor: 'admin',
+    });
+    await setPriceOverride(db, {
+      channel: 'SHOPEE',
+      sku: lowest.sku,
+      priceSen: newerPrice,
+      actor: 'admin',
+    });
+    const gateway = new InMemoryMarketplaceGateway();
+    gateway.failPushes = 1; // the platform rejects the first push, e.g. a brief outage
+
+    for (let run = 0; run < 3; run++) await processPriceSyncs(db, gateway);
+
+    // Only the current price ever reaches the platform, so the last price it holds is the newest.
+    expect(gateway.pushed.filter((p) => p.sku === lowest.sku).map((p) => p.priceSen)).toEqual([
+      newerPrice,
+    ]);
+    expect(await db.priceSync.count({ where: { status: 'PENDING' } })).toBe(0);
+  });
+
   it('does not push anything when the override equals the current price', async () => {
     const { lowest } = await roomyShopeeListing();
     await setPriceOverride(db, {
