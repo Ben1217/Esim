@@ -17,6 +17,8 @@ const EVENT_ORDER_CREATED = 1;
 const EVENT_PROFILE_STATUS = 4;
 const EVENT_ORDER_STATUS = 5;
 const INITIAL_PROVIDER_STATUS = 'NOTACTIVE';
+/** Purchases the provider may still answer for: the create call is queued or was sent. */
+const IN_FLIGHT_PURCHASE = new Set(['PENDING', 'SENT']);
 
 const eventSchema = z.looseObject({
   code: z.string(),
@@ -141,6 +143,12 @@ async function processOrderCreated(db: Db, event: ProviderEvent): Promise<string
       if (purchase.status === 'ISSUED') return 'DUPLICATE';
 
       if (event.code !== PROVIDER_OK) {
+        // A failure only applies to a purchase still in flight. A repeat of it for an attempt that
+        // already failed (or was cancelled by a refund) must not touch the unit, which may by now
+        // belong to an admin's newer attempt.
+        if (!IN_FLIGHT_PURCHASE.has(purchase.status)) {
+          return purchase.status === 'FAILED' ? 'DUPLICATE' : 'IGNORED';
+        }
         await markPurchaseFailed(tx, purchase.id, event.code, event.msg ?? 'issue failed');
         return 'FAILED_RECORDED';
       }

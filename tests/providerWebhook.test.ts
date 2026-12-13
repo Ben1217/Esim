@@ -5,6 +5,7 @@ import {
   buildOrderStatusEvent,
 } from '../src/provider/events.js';
 import { processDeliveries, type EsimMessage, type Notifier } from '../src/services/delivery.js';
+import { retryFailedUnit } from '../src/services/fulfilment.js';
 import { ingestOrder } from '../src/services/orders.js';
 import { handleProviderWebhook } from '../src/services/providerWebhook.js';
 import { closeTestDb, resetDatabase, testDb } from './helpers/db.js';
@@ -244,6 +245,32 @@ describe('eSIM issue failed (eventType 1, non-0000 code)', () => {
       ),
       PROVIDER_SECRET,
     );
+    expect((await db.orderUnit.findFirstOrThrow()).status).toBe('READY');
+  });
+
+  it('ignores a repeated failure for an old attempt while an admin retry is under way', async () => {
+    const order = await placeOrder();
+    await runPurchases(ctx);
+    const first = await firstPurchase();
+    const failure = buildIssueFailedEvent(
+      { idempotencyKey: first.idempotencyKey, channelOrderNo: first.unit.channelOrderNo },
+      PROVIDER_SECRET,
+    );
+    await handleProviderWebhook(db, failure, PROVIDER_SECRET);
+    await retryFailedUnit(db, first.unitId);
+
+    // The provider may deliver the same event more than once.
+    expect((await handleProviderWebhook(db, failure, PROVIDER_SECRET)).body).toEqual(ACK);
+
+    expect((await db.orderUnit.findFirstOrThrow()).status).toBe('PENDING_PURCHASE');
+    expect((await db.order.findUniqueOrThrow({ where: { id: order.id } })).status).toBe('RECEIVED');
+    expect((await db.providerPurchase.findFirstOrThrow({ where: { attempt: 2 } })).status).toBe(
+      'PENDING',
+    );
+
+    // The retry still completes normally.
+    await runPurchases(ctx);
+    await issueEsims(ctx, order.orderNo);
     expect((await db.orderUnit.findFirstOrThrow()).status).toBe('READY');
   });
 });
